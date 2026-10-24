@@ -195,6 +195,13 @@ async function browse(params) {
       PaginasTotales = totalPagesMatch[1];
     }
 
+    // Extraer el Total de Resultados (Fallback a "0" si no se encuentra)
+    let totalResults = "0";
+    const totalResultsMatch = html.match(/totalRecords\s*:\s*(\d+)/);
+    if (totalResultsMatch) {
+      totalResults = totalResultsMatch[1];
+    }
+
     let animes = [];
 
     // 2. Extraer el bloque del array 'results' (usando [\s\S] para capturar con newlines)
@@ -247,11 +254,11 @@ async function browse(params) {
       }).filter(a => a.url !== null); // Limpiamos cualquier error de extracción
     }
 
-    return { PaginasTotales, animes };
+    return { PaginasTotales, totalResults, animes };
 
   } catch (error) {
     console.error('Error al navegar en animeav1:', error.message);
-    return { PaginasTotales: "0", animes: [] };
+    return { PaginasTotales: "0", totalResults: "0", animes: [] };
   }
 }
 
