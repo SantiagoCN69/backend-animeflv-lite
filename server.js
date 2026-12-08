@@ -33,7 +33,8 @@ app.post('/api/notificar', async (req, res) => {
     const firebaseApp = getFirebaseApp();
     const decoded = await getAuth(firebaseApp).verifyIdToken(idToken);
     const remitenteUid = decoded.uid;
-    const { paraUid, remitenteNombre, remitenteFoto, cuerpo, convId, url } = req.body || {};
+    const { paraUid, remitenteNombre, remitenteFoto, cuerpo, convId, url,
+      animeId, animeTitulo, animeCapitulo, animePortada } = req.body || {};
 
     if (!paraUid || paraUid === remitenteUid) {
       return res.status(400).json({ error: 'Destinatario inválido' });
@@ -52,7 +53,11 @@ app.post('/api/notificar', async (req, res) => {
         cuerpo: String(cuerpo || 'Te envió un mensaje').slice(0, 140),
         icono: String(remitenteFoto || '/icons/icon-192.png'),
         convId: String(convId || ''),
-        url: String(url || `/?amigos&amigo=${encodeURIComponent(remitenteUid)}`)
+        url: String(url || `/?amigos&amigo=${encodeURIComponent(remitenteUid)}`),
+        animeId: String(animeId || ''),
+        animeTitulo: String(animeTitulo || ''),
+        animeCapitulo: String(animeCapitulo || ''),
+        animePortada: String(animePortada || '')
       },
       webpush: {
         headers: { Urgency: 'high' }
