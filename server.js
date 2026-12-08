@@ -50,7 +50,7 @@ app.post('/api/notificar', async (req, res) => {
       data: {
         titulo: String(remitenteNombre || 'Nuevo mensaje'),
         cuerpo: String(cuerpo || 'Te envió un mensaje').slice(0, 140),
-        icono: String(remitenteFoto || ''),
+        icono: String(remitenteFoto || '/icons/icon-192.png'),
         convId: String(convId || ''),
         url: String(url || `/?amigos&amigo=${encodeURIComponent(remitenteUid)}`)
       },
