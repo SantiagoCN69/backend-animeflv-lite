@@ -1,9 +1,81 @@
+require('dotenv').config();
+
 const express = require('express');
 const cors = require('cors');
+const { cert, getApps, initializeApp } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
+const { getDatabase } = require('firebase-admin/database');
+const { getMessaging } = require('firebase-admin/messaging');
 const app = express();
 const animeav1 = require('./sources/animeav1');
 
 app.use(cors());
+app.use(express.json());
+
+let firebaseApp;
+
+function getFirebaseApp() {
+  if (!firebaseApp) {
+    firebaseApp = getApps()[0] || initializeApp({
+      credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)),
+      databaseURL: process.env.FIREBASE_DATABASE_URL
+    });
+  }
+  return firebaseApp;
+}
+
+app.post('/api/notificar', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+    if (!idToken) return res.status(401).json({ error: 'No autorizado' });
+
+    const firebaseApp = getFirebaseApp();
+    const decoded = await getAuth(firebaseApp).verifyIdToken(idToken);
+    const remitenteUid = decoded.uid;
+    const { paraUid, remitenteNombre, remitenteFoto, cuerpo, convId, url } = req.body || {};
+
+    if (!paraUid || paraUid === remitenteUid) {
+      return res.status(400).json({ error: 'Destinatario inválido' });
+    }
+
+    const snap = await getDatabase(firebaseApp).ref(`tokens/${paraUid}`).get();
+    if (!snap.exists()) return res.json({ enviados: 0 });
+
+    const tokens = Object.keys(snap.val());
+    if (!tokens.length) return res.json({ enviados: 0 });
+
+    const respuesta = await getMessaging(firebaseApp).sendEachForMulticast({
+      tokens,
+      data: {
+        titulo: String(remitenteNombre || 'Nuevo mensaje'),
+        cuerpo: String(cuerpo || 'Te envió un mensaje').slice(0, 140),
+        icono: String(remitenteFoto || ''),
+        convId: String(convId || ''),
+        url: String(url || `/?amigos&amigo=${encodeURIComponent(remitenteUid)}`)
+      },
+      webpush: {
+        headers: { Urgency: 'high' }
+      }
+    });
+
+    const invalidos = {};
+    respuesta.responses.forEach((r, idx) => {
+      const code = r.error?.code;
+      if (code === 'messaging/registration-token-not-registered' || code === 'messaging/invalid-registration-token') {
+        invalidos[tokens[idx]] = null;
+      }
+    });
+    if (Object.keys(invalidos).length) {
+      await getDatabase(firebaseApp).ref(`tokens/${paraUid}`).update(invalidos);
+    }
+
+    res.json({ enviados: respuesta.successCount });
+  } catch (err) {
+    console.error('Error enviando push:', err);
+    res.status(500).json({ error: 'Error interno' });
+  }
+});
 
 // Últimos capítulos
 app.get('/api/latest', async (req, res) => {
