@@ -6,8 +6,10 @@ const { cert, getApps, initializeApp } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
 const { getDatabase } = require('firebase-admin/database');
 const { getMessaging } = require('firebase-admin/messaging');
+const { getFirestore } = require('firebase-admin/firestore');
 const app = express();
 const animeav1 = require('./sources/animeav1');
+const animesFirestore = require('./sources/firestore-animes');
 
 app.use(cors());
 app.use(express.json());
@@ -22,6 +24,20 @@ function getFirebaseApp() {
     });
   }
   return firebaseApp;
+}
+
+// Middleware de autenticación Firebase (Bearer ID token), reutilizable.
+async function requireAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+    if (!idToken) return res.status(401).json({ error: 'No autorizado' });
+    const decoded = await getAuth(getFirebaseApp()).verifyIdToken(idToken);
+    req.uid = decoded.uid;
+    next();
+  } catch (err) {
+    res.status(401).json({ error: 'No autorizado' });
+  }
 }
 
 app.post('/api/notificar', async (req, res) => {
@@ -129,10 +145,43 @@ app.get('/api/anime', async (req, res) => {
 
   try {
     const data = await animeav1.getAnimeDetails(id);
+    // La API es la fuente de verdad: se guarda en Firestore en segundo plano
+    // sin bloquear la respuesta. Solo escribe si los campos cambiaron.
+    animesFirestore.upsertAnimeDesdeApi(id, data)
+      .then(cambio => { if (cambio) console.log(`[firestore] datos-animes/${id} actualizado`); })
+      .catch(err => console.error(`[firestore] Error guardando anime ${id}:`, err.message));
     res.json(data);
   } catch (error) {
     console.error('Error en /api/anime:', error);
     res.status(500).json({ error: error.message });
+  }
+});
+
+// Unir servidores de un episodio en datos-animes (requiere sesión)
+app.post('/api/anime/servidores', requireAuth, async (req, res) => {
+  const { animeId, number, servidores } = req.body || {};
+  if (!animeId || number === undefined || number === null || !Array.isArray(servidores)) {
+    return res.status(400).json({ error: 'Datos inválidos' });
+  }
+  try {
+    const episodios = await animesFirestore.agregarServidoresEpisodio(animeId, number, servidores);
+    res.json({ ok: true, episodios });
+  } catch (error) {
+    console.error('Error en /api/anime/servidores:', error);
+    res.status(500).json({ error: 'Error interno' });
+  }
+});
+
+// Guardar asociación TMDB de un anime (requiere sesión)
+app.post('/api/anime/tmdb', requireAuth, async (req, res) => {
+  const { id, tmdbId, tmdbSeason, tmdbMediaType } = req.body || {};
+  if (!id) return res.status(400).json({ error: 'ID de anime requerido' });
+  try {
+    const ok = await animesFirestore.guardarTmdb(id, { tmdbId, tmdbSeason, tmdbMediaType });
+    res.json({ ok });
+  } catch (error) {
+    console.error('Error en /api/anime/tmdb:', error);
+    res.status(500).json({ error: 'Error interno' });
   }
 });
 
@@ -168,6 +217,88 @@ app.get('/api/schedule', async (req, res) => {
   }
 });
 
+// Sincronización periódica con Firestore: el backend es el único que escribe
+// en las colecciones públicas de datos. Antes de escribir se lee el documento
+// y solo se actualiza si el contenido realmente cambió.
+const SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const NOTICIAS_API_URL = process.env.NOTICIAS_API_URL
+  || 'https://backend-noticias-anime.onrender.com/api/noticias';
+
+function normalizar(valor) {
+  if (valor === null || typeof valor !== 'object') return valor;
+  if (Array.isArray(valor)) return valor.map(normalizar);
+  return Object.keys(valor).sort().reduce((res, key) => ({
+    ...res,
+    [key]: normalizar(valor[key])
+  }), {});
+}
+
+function extraerListaNoticias(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (!payload || typeof payload !== 'object') return [];
+  if (Array.isArray(payload.noticias)) return payload.noticias;
+  if (Array.isArray(payload.data)) return payload.data;
+  if (Array.isArray(payload.items)) return payload.items;
+  return [];
+}
+
+async function escribirSiCambio(ref, itemsNuevos, campo, docData) {
+  const snap = await ref.get();
+  const actuales = snap.exists() ? (snap.data()[campo] ?? []) : null;
+  if (actuales !== null
+      && JSON.stringify(normalizar(actuales)) === JSON.stringify(normalizar(itemsNuevos))) {
+    return false;
+  }
+  await ref.set(docData);
+  return true;
+}
+
+async function sincronizarUltimosCapitulos() {
+  const items = await animeav1.getLatestEpisodes();
+  if (!Array.isArray(items) || !items.length) return;
+
+  const ref = getFirestore(getFirebaseApp())
+    .collection('ultimos-capitulos').doc('ultimosCapitulos');
+  const cambio = await escribirSiCambio(
+    ref, items, 'items',
+    { items, lastUpdated: new Date().toISOString() }
+  );
+  if (cambio) console.log('[sync] ultimos-capitulos actualizado');
+}
+
+async function sincronizarNoticias() {
+  const res = await fetch(NOTICIAS_API_URL);
+  if (!res.ok) throw new Error(`API noticias ${res.status}`);
+  const noticias = extraerListaNoticias(await res.json().catch(() => null));
+  if (!noticias.length) return;
+
+  const ref = getFirestore(getFirebaseApp())
+    .collection('noticias').doc('noticias');
+  const cambio = await escribirSiCambio(
+    ref, noticias, 'noticias',
+    { noticias, lastUpdated: new Date().toISOString() }
+  );
+  if (cambio) console.log('[sync] noticias actualizado');
+}
+
+async function sincronizarTodo() {
+  if (!process.env.FIREBASE_SERVICE_ACCOUNT) return;
+  try {
+    await sincronizarUltimosCapitulos();
+  } catch (err) {
+    console.error('[sync] Error ultimos-capitulos:', err.message);
+  }
+  try {
+    await sincronizarNoticias();
+  } catch (err) {
+    console.error('[sync] Error noticias:', err.message);
+  }
+}
+
 // Iniciar servidor
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => console.log(`Servidor en http://localhost:${PORT}`));
+
+// Primera sincronización al arrancar y luego cada 5 minutos
+setTimeout(sincronizarTodo, 10000);
+setInterval(sincronizarTodo, SYNC_INTERVAL_MS);
