@@ -164,7 +164,7 @@ async function upsertAnimeDesdeApi(animeId, dataApi) {
   const ref = docRef(animeId);
   return getDb().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
-    const guardado = snap.exists() ? snap.data() : {};
+    const guardado = snap.exists ? snap.data() : {};
     const fusionado = fusionarAnimeConGuardado(anime, guardado);
 
     // El documento también guarda `cover`/`banner` en inglés (los escribe
@@ -199,7 +199,7 @@ async function agregarServidoresEpisodio(animeId, numeroEpisodio, servidoresNuev
   const ref = docRef(animeId);
   return getDb().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
-    const datos = snap.exists() ? snap.data() : {};
+    const datos = snap.exists ? snap.data() : {};
     const episodios = Array.isArray(datos.episodios) ? [...datos.episodios] : [];
     const idx = episodios.findIndex(e => String(e.number) === String(numeroEpisodio));
 

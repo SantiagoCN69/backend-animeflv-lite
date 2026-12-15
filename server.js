@@ -168,7 +168,7 @@ app.post('/api/anime/servidores', requireAuth, async (req, res) => {
     res.json({ ok: true, episodios });
   } catch (error) {
     console.error('Error en /api/anime/servidores:', error);
-    res.status(500).json({ error: 'Error interno' });
+    res.status(500).json({ error: 'Error interno', detalle: error.message });
   }
 });
 
@@ -244,7 +244,7 @@ function extraerListaNoticias(payload) {
 
 async function escribirSiCambio(ref, itemsNuevos, campo, docData) {
   const snap = await ref.get();
-  const actuales = snap.exists() ? (snap.data()[campo] ?? []) : null;
+  const actuales = snap.exists ? (snap.data()[campo] ?? []) : null;
   if (actuales !== null
       && JSON.stringify(normalizar(actuales)) === JSON.stringify(normalizar(itemsNuevos))) {
     return false;
