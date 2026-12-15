@@ -434,22 +434,20 @@ async function getEpisodeLinks(url) {
       }
     };
 
-    // Extraer primero los latinos (DUB) si prefieres que salgan arriba, o los SUB
-    const dubMatch = embedsBlock.match(/DUB\s*:\s*\[(.*?)\]/);
-    if (dubMatch) extractServers(dubMatch[1], "(Lat)");
-
-    // Extraer subtitulados (SUB)
-    const subMatch = embedsBlock.match(/SUB\s*:\s*\[(.*?)\]/);
-    if (subMatch) extractServers(subMatch[1], "(Sub)");
+    // Recorrer las claves de embeds en el orden en que aparecen en la página
+    // (animeav1 suele poner SUB primero = servidor por defecto)
+    const langSuffix = { DUB: "(Lat)", SUB: "(Sub)" };
+    const sectionsRegex = /([A-Za-z]+)\s*:\s*\[([\s\S]*?)\]/g;
+    let sectionMatch;
+    while ((sectionMatch = sectionsRegex.exec(embedsBlock)) !== null) {
+      extractServers(sectionMatch[2], langSuffix[sectionMatch[1]] || `(${sectionMatch[1]})`);
+    }
 
     if (servidores.length === 0) {
       throw new Error('No se encontraron links de video útiles');
     }
 
-    return { 
-      video: servidores[0].url, 
-      servidores 
-    };
+    return { servidores };
   } catch (error) {
     console.error("Error obteniendo links del episodio en AnimeAV1:", error.message);
     throw error;
