@@ -5,6 +5,12 @@
 // la API no devuelve: `manual`, servidores agregados por episodio y los
 // campos TMDB (tmdbId, tmdbSeason, tmdbMediaType).
 //
+// `episodios` se guarda como MAPA { ep_N: {...} } en vez de array: así el
+// merge de Firestore conserva los `servidores` de cada episodio y los
+// capítulos manuales sin lecturas extra, y /api/anime/servidores puede
+// hacer arrayUnion por ruta de puntos. Los documentos antiguos en formato
+// array se convierten de forma perezosa la primera vez que se escriben.
+//
 // La lógica de fusión es un port fiel de scripts/anime.js y scripts/ver.js
 // del frontend para que el documento quede exactamente igual que si lo
 // hubiera escrito el cliente.
@@ -171,11 +177,51 @@ function fusionarAnimeConGuardado(animeApi, datosGuardados = null) {
   };
 }
 
+// --- Formato mapa de `episodios` ---------------------------------------------
+
+// Clave del episodio dentro del mapa. Debe ser segura para la notación de
+// puntos de Firestore (sin '.', '/', '[', etc.). Los números se canonizan
+// (5, "5" y "05" → ep_5; 1.5 → ep_1_5) para que el upsert y el endpoint de
+// servidores siempre caigan en la misma clave. El campo `number` dentro
+// del episodio conserva el valor original para la UI.
+function claveEpisodio(number) {
+  const vacio = number === null || number === undefined || String(number).trim() === '';
+  const n = vacio ? NaN : Number(number);
+  const base = Number.isFinite(n) ? String(n) : String(number ?? '').trim();
+  return 'ep_' + base.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+// Acepta `episodios` como array (formato viejo) o mapa (formato nuevo) y
+// devuelve siempre un array ordenado por `number` (los no numéricos van
+// al final, ordenados como texto).
+function episodiosAArray(episodios) {
+  if (Array.isArray(episodios)) return episodios;
+  if (!episodios || typeof episodios !== 'object') return [];
+  const peso = n => {
+    const v = Number(n);
+    return Number.isFinite(v) ? v : Number.MAX_SAFE_INTEGER;
+  };
+  return Object.values(episodios)
+    .filter(ep => ep && typeof ep === 'object' && ep.number !== undefined)
+    .sort((a, b) => peso(a.number) - peso(b.number)
+      || String(a.number).localeCompare(String(b.number)));
+}
+
+// Convierte la lista fusionada (array) al formato mapa que se persiste.
+// Los episodios sin `number` no se pueden indexar y se descartan.
+function episodiosAMapa(episodios) {
+  const mapa = {};
+  for (const ep of episodiosAArray(episodios)) {
+    if (ep && ep.number !== undefined) mapa[claveEpisodio(ep.number)] = ep;
+  }
+  return mapa;
+}
+
 /**
  * Upsert del documento del anime tras una respuesta de /api/anime.
- * Solo escribe si los campos de la API cambiaron; nunca toca `manual`,
- * servidores por episodio ni campos TMDB (se conservan vía merge).
- * Devuelve true si escribió.
+ * Solo escribe si los campos de la API cambiaron o si `episodios` aún
+ * está en formato array (migración perezosa a mapa). Conserva `manual`,
+ * servidores por episodio y campos TMDB. Devuelve true si escribió.
  */
 async function upsertAnimeDesdeApi(animeId, dataApi) {
   const anime = normalizarAnimeApi(dataApi);
@@ -190,15 +236,23 @@ async function upsertAnimeDesdeApi(animeId, dataApi) {
   const cambio = await getDb().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     const guardado = snap.exists ? snap.data() : {};
-    const fusionado = fusionarAnimeConGuardado(anime, guardado);
+    // La fusión trabaja siempre con arrays: el mapa se aplana antes.
+    const guardadoNorm = { ...guardado, episodios: episodiosAArray(guardado.episodios) };
+    const fusionado = fusionarAnimeConGuardado(anime, guardadoNorm);
 
     // El documento también guarda `cover`/`banner` en inglés (los escribe
     // /ver). Se incluyen para que el esquema quede igual que antes.
     fusionado.cover = dataApi.cover || '';
     fusionado.banner = dataApi.banner || fusionado.banner || '';
 
-    if (compararDatosApi(guardado, fusionado)) return false;
+    // Si los datos no cambiaron y `episodios` ya es mapa, no escribir.
+    // Con array (formato viejo) se escribe aunque coincida: es la
+    // migración perezosa a mapa.
+    if (compararDatosApi(guardadoNorm, fusionado) && !Array.isArray(guardado.episodios)) {
+      return false;
+    }
 
+    fusionado.episodios = episodiosAMapa(fusionado.episodios);
     tx.set(ref, { ...fusionado, fechaGuardado: FieldValue.serverTimestamp() }, { merge: true });
     return true;
   });
@@ -221,51 +275,54 @@ function normalizarServidor(servidor) {
 }
 
 /**
- * Une los servidores de un episodio en datos-animes/{id}.episodios[].
- * Conserva los ya guardados (incluidos manuales) y solo agrega URLs nuevas.
- * Devuelve el array de episodios resultante.
+ * Agrega servidores a un episodio en datos-animes/{id}.episodios (mapa).
+ * Camino rápido sin lecturas: arrayUnion sobre
+ * `episodios.{clave}.servidores` deduplica objetos idénticos y no toca el
+ * resto del documento. Si `episodios` todavía es array (documento sin
+ * migrar) la notación de puntos falla y se convierte a mapa en una
+ * transacción, que además deduplica por url/code como antes.
+ * Devuelve el array de episodios solo en el camino de transacción.
  */
 async function agregarServidoresEpisodio(animeId, numeroEpisodio, servidoresNuevos) {
+  const nuevos = (Array.isArray(servidoresNuevos) ? servidoresNuevos : [])
+    .map(normalizarServidor)
+    .filter(s => s && (s.url || s.code || s.name));
+  if (!animeId || !nuevos.length) return null;
+
+  const clave = claveEpisodio(numeroEpisodio);
   const ref = docRef(animeId);
+
+  try {
+    await ref.set({
+      [`episodios.${clave}.number`]: numeroEpisodio,
+      [`episodios.${clave}.servidores`]: FieldValue.arrayUnion(...nuevos)
+    }, { merge: true });
+    return null;
+  } catch (err) {
+    // `episodios` es array o el documento no existe aún: migrar a mapa.
+  }
+
   return getDb().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     const datos = snap.exists ? snap.data() : {};
-    const episodios = Array.isArray(datos.episodios) ? [...datos.episodios] : [];
-    const idx = episodios.findIndex(e => String(e.number) === String(numeroEpisodio));
+    const mapa = episodiosAMapa(datos.episodios);
+    const ep = mapa[clave] || {};
 
-    const existentes = (idx === -1
-      ? []
-      : Array.isArray(episodios[idx].servidores) ? episodios[idx].servidores : []
-    ).map(normalizarServidor);
-
+    const existentes = (Array.isArray(ep.servidores) ? ep.servidores : [])
+      .map(normalizarServidor);
     const clavesExistentes = new Set(existentes.map(s => s?.url || s?.code).filter(Boolean));
     const finales = [...existentes];
-    (Array.isArray(servidoresNuevos) ? servidoresNuevos : []).forEach(servidor => {
-      const clave = servidor?.url || servidor?.code;
-      if (!clave || !clavesExistentes.has(clave)) {
+    nuevos.forEach(servidor => {
+      const claveServidor = servidor?.url || servidor?.code;
+      if (!claveServidor || !clavesExistentes.has(claveServidor)) {
         finales.push(servidor);
-        if (clave) clavesExistentes.add(clave);
+        if (claveServidor) clavesExistentes.add(claveServidor);
       }
     });
 
-    // Si no llegó nada nuevo (mismo anime/capítulo visto por otro usuario
-    // hace un momento), no escribir: evita writes redundantes en Firestore.
-    const estable = v => v === null || typeof v !== 'object' ? v
-      : Array.isArray(v) ? v.map(estable)
-      : Object.keys(v).sort().reduce((r, k) => ({ ...r, [k]: estable(v[k]) }), {});
-    const sinCambios = idx !== -1
-      && existentes.length === finales.length
-      && JSON.stringify(estable(existentes)) === JSON.stringify(estable(finales));
-    if (sinCambios) return episodios;
-
-    if (idx !== -1) {
-      episodios[idx] = { ...episodios[idx], servidores: finales };
-    } else {
-      episodios.push({ number: numeroEpisodio, servidores: finales });
-    }
-
-    tx.set(ref, { episodios }, { merge: true });
-    return episodios;
+    mapa[clave] = { ...ep, number: numeroEpisodio, servidores: finales };
+    tx.set(ref, { episodios: mapa }, { merge: true });
+    return episodiosAArray(mapa);
   });
 }
 
@@ -291,5 +348,8 @@ module.exports = {
   // exportados para tests
   normalizarAnimeApi,
   fusionarAnimeConGuardado,
-  compararDatosApi
+  compararDatosApi,
+  claveEpisodio,
+  episodiosAArray,
+  episodiosAMapa
 };
