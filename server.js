@@ -220,7 +220,7 @@ app.get('/api/schedule', async (req, res) => {
 // Sincronización periódica con Firestore: el backend es el único que escribe
 // en las colecciones públicas de datos. Antes de escribir se lee el documento
 // y solo se actualiza si el contenido realmente cambió.
-const SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const SYNC_INTERVAL_MS = 30 * 60 * 1000;
 const NOTICIAS_API_URL = process.env.NOTICIAS_API_URL
   || 'https://backend-noticias-anime.onrender.com/api/noticias';
 
@@ -299,6 +299,6 @@ async function sincronizarTodo() {
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => console.log(`Servidor en http://localhost:${PORT}`));
 
-// Primera sincronización al arrancar y luego cada 5 minutos
+// Primera sincronización al arrancar y luego cada 30 minutos
 setTimeout(sincronizarTodo, 10000);
 setInterval(sincronizarTodo, SYNC_INTERVAL_MS);
