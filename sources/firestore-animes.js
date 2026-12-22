@@ -32,6 +32,26 @@ function docRef(animeId) {
   return getDb().collection('datos-animes').doc(animeId);
 }
 
+// Caché en memoria: hash del payload normalizado por animeId.
+// La API devuelve los mismos datos para el mismo anime miles de veces al
+// día; sin este caché cada request pagaba una transacción (1 lectura de
+// Firestore) aunque nada hubiera cambiado. Se poda por tamaño (FIFO) y se
+// reinicia con el proceso, lo cual es seguro: el primer request tras un
+// arranque repuebla la entrada.
+const HASH_POR_ANIME_MAX = 5000;
+const hashUltimoPayload = new Map();
+
+function registrarHash(animeId, hash) {
+  hashUltimoPayload.delete(animeId);
+  hashUltimoPayload.set(animeId, hash);
+  if (hashUltimoPayload.size > HASH_POR_ANIME_MAX) {
+    const iter = hashUltimoPayload.keys();
+    for (let i = 0; i < hashUltimoPayload.size - HASH_POR_ANIME_MAX; i++) {
+      hashUltimoPayload.delete(iter.next().value);
+    }
+  }
+}
+
 // --- Puertos de scripts/anime.js -------------------------------------------
 
 // Equivalente a normalizarDatosAPI(data) del frontend.
@@ -161,8 +181,13 @@ async function upsertAnimeDesdeApi(animeId, dataApi) {
   const anime = normalizarAnimeApi(dataApi);
   if (!anime || !anime.id || !animeId) return false;
 
+  // Payload idéntico al último procesado: el documento ya refleja estos
+  // datos, así que se evita la transacción (y su lectura) por completo.
+  const hash = JSON.stringify(anime);
+  if (hashUltimoPayload.get(animeId) === hash) return false;
+
   const ref = docRef(animeId);
-  return getDb().runTransaction(async (tx) => {
+  const cambio = await getDb().runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     const guardado = snap.exists ? snap.data() : {};
     const fusionado = fusionarAnimeConGuardado(anime, guardado);
@@ -177,6 +202,11 @@ async function upsertAnimeDesdeApi(animeId, dataApi) {
     tx.set(ref, { ...fusionado, fechaGuardado: FieldValue.serverTimestamp() }, { merge: true });
     return true;
   });
+
+  // Solo se registra el hash cuando la transacción terminó bien: si falló,
+  // el próximo request idéntico debe reintentar la escritura.
+  registrarHash(animeId, hash);
+  return cambio;
 }
 
 // --- Puertos de scripts/ver.js ----------------------------------------------
