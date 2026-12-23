@@ -135,7 +135,8 @@ app.get('/api/browse', async (req, res) => {
   }
 });
 
-// Detalles de anime
+// Detalles de anime. No toca Firestore: el frontend compara el doc que ya
+// leyó con esta respuesta y avisa con POST /api/anime/guardar si hay cambios.
 app.get('/api/anime', async (req, res) => {
   const id = req.query.id;
 
@@ -145,16 +146,40 @@ app.get('/api/anime', async (req, res) => {
 
   try {
     const data = await animeav1.getAnimeDetails(id);
-    // La API es la fuente de verdad: se guarda en Firestore en segundo plano
-    // sin bloquear la respuesta. Solo escribe si los campos cambiaron.
-    animesFirestore.upsertAnimeDesdeApi(id, data)
-      .then(cambio => { if (cambio) console.log(`[firestore] datos-animes/${id} actualizado`); })
-      .catch(err => console.error(`[firestore] Error guardando anime ${id}:`, err.message));
     res.json(data);
   } catch (error) {
     console.error('Error en /api/anime:', error);
     res.status(500).json({ error: error.message });
   }
+});
+
+// El frontend detectó que datos-animes/{id} difiere de la API y pide la
+// sincronización. El backend re-consulta la fuente y hace el upsert en
+// segundo plano: el cliente no puede falsificar el contenido porque los
+// datos siempre salen de animeav1, nunca del body del request.
+// Cooldown por anime para que un cliente en bucle no dispare scraping
+// infinito de la fuente.
+const COOLDOWN_GUARDAR_MS = 60 * 1000;
+const ultimoGuardarAnime = new Map();
+
+app.post('/api/anime/guardar', (req, res) => {
+  const { id } = req.body || {};
+  if (!id) return res.status(400).json({ error: 'ID de anime requerido' });
+
+  const ahora = Date.now();
+  const ultimo = ultimoGuardarAnime.get(id) || 0;
+  if (ahora - ultimo < COOLDOWN_GUARDAR_MS) {
+    return res.json({ ok: true, omitido: 'cooldown' });
+  }
+  ultimoGuardarAnime.set(id, ahora);
+  if (ultimoGuardarAnime.size > 5000) ultimoGuardarAnime.clear();
+
+  res.json({ ok: true });
+
+  animeav1.getAnimeDetails(id)
+    .then(data => animesFirestore.upsertAnimeDesdeApi(id, data))
+    .then(cambio => { if (cambio) console.log(`[firestore] datos-animes/${id} actualizado`); })
+    .catch(err => console.error(`[firestore] Error guardando anime ${id}:`, err.message));
 });
 
 // Unir servidores de un episodio en datos-animes (requiere sesión)
